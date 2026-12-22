@@ -1,0 +1,305 @@
+Attach the Dolby Vision RPU to MediaCodec output frames, so a renderer that
+applies it (mpv's gpu-next through libplacebo) can reshape hardware-decoded
+profile 5 frames, which are otherwise purple and green. From vidzer-app's
+libmpv-android-video-build (mediacodec-dovi-rpu.patch), rebased onto FFmpeg 9.1
+and the Dolby Vision decoder patches before it.
+
+diff --git a/configure b/configure
+index 2138fb8..5128f82 100755
+--- a/configure
++++ b/configure
+@@ -3632,7 +3632,7 @@ hevc_cuvid_decoder_deps="cuvid"
+ hevc_cuvid_decoder_select="hevc_mp4toannexb_bsf"
+ hevc_d3d12va_encoder_select="cbs_h265 d3d12va_encode"
+ hevc_mediacodec_decoder_deps="mediacodec"
+-hevc_mediacodec_decoder_select="hevc_mp4toannexb_bsf hevc_parser"
++hevc_mediacodec_decoder_select="dovi_rpudec hevc_mp4toannexb_bsf hevc_parser"
+ hevc_mediacodec_encoder_deps="mediacodec"
+ hevc_mediacodec_encoder_select="extract_extradata_bsf hevc_metadata"
+ hevc_mf_encoder_deps="mediafoundation"
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index 7320b44..26042db 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -881,6 +881,12 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+         } else if (ret < 0) {
+             return ret;
+         }
++
++        ret = ff_mediacodec_dec_parse_dovi(avctx, s->ctx, &s->buffered_pkt);
++        if (ret < 0) {
++            av_packet_unref(&s->buffered_pkt);
++            return ret;
++        }
+     }
+ 
+     return AVERROR(EAGAIN);
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index 6d9b9e4..f3dc0b3 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -23,6 +23,8 @@
+ #include <string.h>
+ #include <sys/types.h>
+ 
++#include "config.h"
++
+ #include "libavutil/avassert.h"
+ #include "libavutil/common.h"
+ #include "libavutil/hwcontext_mediacodec.h"
+@@ -727,6 +729,150 @@ static int mediacodec_dec_parse_format(AVCodecContext *avctx, MediaCodecDecConte
+         av_assert0(0);
+ }
+ 
++static void mediacodec_dovi_clear_queue(MediaCodecDecContext *s)
++{
++    for (int i = 0; i < MEDIACODEC_DOVI_QUEUE_SIZE; i++) {
++        av_buffer_unref(&s->dovi_queue[i].metadata);
++        av_buffer_unref(&s->dovi_queue[i].rpu);
++    }
++}
++
++static void mediacodec_dovi_uninit(MediaCodecDecContext *s)
++{
++    mediacodec_dovi_clear_queue(s);
++#if CONFIG_DOVI_RPUDEC
++    ff_dovi_ctx_unref(&s->dovi);
++#endif
++    av_freep(&s->dovi_rbsp);
++    s->dovi_rbsp_size = 0;
++    s->dovi_enabled = 0;
++}
++
++/* Start of the next NAL unit (the byte after 00 00 01), or end. */
++static const uint8_t *mediacodec_next_nal(const uint8_t *p, const uint8_t *end)
++{
++    for (; end - p >= 3; p++) {
++        if (p[2] > 1)
++            p += 2;
++        else if (!p[0] && !p[1] && p[2] == 1)
++            return p + 3;
++    }
++    return end;
++}
++
++int ff_mediacodec_dec_parse_dovi(AVCodecContext *avctx, MediaCodecDecContext *s,
++                                 const AVPacket *pkt)
++{
++#if CONFIG_DOVI_RPUDEC
++    const uint8_t *p, *end, *nal = NULL, *nal_end = NULL;
++    const uint8_t *sd;
++    size_t sd_size;
++    AVDOVIMetadata *metadata = NULL;
++    AVBufferRef *metadata_buf = NULL, *rpu_buf = NULL;
++    MediaCodecDoviEntry *entry;
++    unsigned rbsp_size = 0;
++    int zeros = 0;
++    int64_t pts;
++    int ret;
++
++    if (!s->dovi_enabled || !pkt->size)
++        return 0;
++
++    sd = av_packet_get_side_data(pkt, AV_PKT_DATA_DOVI_CONF, &sd_size);
++    if (sd && sd_size >= sizeof(s->dovi.cfg))
++        s->dovi.cfg = *(const AVDOVIDecoderConfigurationRecord *) sd;
++
++    /* The RPU is the last NAL unit of the access unit, as in hevcdec. */
++    end = pkt->data + pkt->size;
++    p = mediacodec_next_nal(pkt->data, end);
++    while (p < end) {
++        const uint8_t *next = mediacodec_next_nal(p, end);
++        nal = p;
++        nal_end = next == end ? end : next - 3;
++        p = next;
++    }
++    if (!nal)
++        return 0;
++    while (nal_end > nal && !nal_end[-1])
++        nal_end--; /* trailing_zero_8bits / next start code's leading zero */
++
++    /* NAL type 62 (UNSPEC62), nuh_layer_id 0, TemporalId 0 */
++    if (nal_end - nal <= 2 || ((nal[0] >> 1) & 0x3f) != 62 ||
++        (nal[0] & 1) || (nal[1] >> 3) || (nal[1] & 7) != 1)
++        return 0;
++    nal += 2;
++
++    /* Remove emulation prevention bytes: ff_dovi_rpu_parse() wants the RBSP. */
++    av_fast_padded_malloc(&s->dovi_rbsp, &s->dovi_rbsp_size, nal_end - nal);
++    if (!s->dovi_rbsp)
++        return AVERROR(ENOMEM);
++    for (const uint8_t *q = nal; q < nal_end; q++) {
++        if (zeros >= 2 && *q == 3) {
++            zeros = 0;
++            continue;
++        }
++        s->dovi_rbsp[rbsp_size++] = *q;
++        zeros = *q ? 0 : zeros + 1;
++    }
++
++    ret = ff_dovi_rpu_parse(&s->dovi, s->dovi_rbsp, rbsp_size, avctx->err_recognition);
++    if (ret < 0) {
++        av_log(avctx, AV_LOG_WARNING, "Error parsing DOVI NAL unit.\n");
++        return 0; /* ignore, as hevcdec does */
++    }
++
++    ret = ff_dovi_get_metadata(&s->dovi, &metadata);
++    if (ret <= 0)
++        return ret; /* 0: incomplete metadata */
++    metadata_buf = av_buffer_create((uint8_t *) metadata, ret, NULL, NULL, 0);
++    if (!metadata_buf) {
++        av_free(metadata);
++        return AVERROR(ENOMEM);
++    }
++    rpu_buf = av_buffer_alloc(nal_end - nal);
++    if (!rpu_buf) {
++        av_buffer_unref(&metadata_buf);
++        return AVERROR(ENOMEM);
++    }
++    memcpy(rpu_buf->data, nal, nal_end - nal);
++
++    /* Same conversion as ff_mediacodec_dec_send(), so the output buffer's
++     * presentationTimeUs matches. */
++    pts = pkt->pts == AV_NOPTS_VALUE ? 0 : pkt->pts;
++    if (pts && avctx->pkt_timebase.num && avctx->pkt_timebase.den)
++        pts = av_rescale_q(pts, avctx->pkt_timebase, AV_TIME_BASE_Q);
++
++    /* Entries whose frame never comes out (dropped, flushed) are recycled. */
++    entry = &s->dovi_queue[s->dovi_queue_next++ % MEDIACODEC_DOVI_QUEUE_SIZE];
++    av_buffer_unref(&entry->metadata);
++    av_buffer_unref(&entry->rpu);
++    entry->pts = pts;
++    entry->metadata = metadata_buf;
++    entry->rpu = rpu_buf;
++#endif
++    return 0;
++}
++
++static int mediacodec_dovi_attach(MediaCodecDecContext *s, int64_t pts, AVFrame *frame)
++{
++    for (int i = 0; i < MEDIACODEC_DOVI_QUEUE_SIZE; i++) {
++        MediaCodecDoviEntry *entry = &s->dovi_queue[i];
++        if (!entry->metadata || entry->pts != pts)
++            continue;
++
++        if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_DOVI_METADATA, entry->metadata))
++            return AVERROR(ENOMEM);
++        entry->metadata = NULL;
++        if (entry->rpu) {
++            if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER, entry->rpu))
++                return AVERROR(ENOMEM);
++            entry->rpu = NULL;
++        }
++        return 0;
++    }
++    return 0;
++}
++
+ static int mediacodec_dec_flush_codec(AVCodecContext *avctx, MediaCodecDecContext *s)
+ {
+     FFAMediaCodec *codec = s->codec;
+@@ -741,6 +887,11 @@ static int mediacodec_dec_flush_codec(AVCodecContext *avctx, MediaCodecDecContex
+     atomic_init(&s->hw_buffer_count, 0);
+     s->current_input_buffer = -1;
+ 
++    mediacodec_dovi_clear_queue(s);
++#if CONFIG_DOVI_RPUDEC
++    ff_dovi_ctx_flush(&s->dovi);
++#endif
++
+     status = ff_AMediaCodec_flush(codec);
+     if (status < 0) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to flush codec\n");
+@@ -854,6 +1005,16 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
+     atomic_init(&s->serial, 1);
+     s->current_input_buffer = -1;
+ 
++#if CONFIG_DOVI_RPUDEC
++    if (avctx->codec_id == AV_CODEC_ID_HEVC) {
++        const AVPacketSideData *sd = ff_get_coded_side_data(avctx, AV_PKT_DATA_DOVI_CONF);
++        s->dovi.logctx = avctx;
++        if (sd && sd->size >= sizeof(s->dovi.cfg))
++            s->dovi.cfg = *(const AVDOVIDecoderConfigurationRecord *) sd->data;
++        s->dovi_enabled = 1;
++    }
++#endif
++
+     if (avctx->codec_type == AVMEDIA_TYPE_AUDIO)
+         ret = mediacodec_dec_get_audio_codec(avctx, s, mime, format);
+     else if (avctx->codec_type == AVMEDIA_TYPE_VIDEO)
+@@ -1071,6 +1232,12 @@ int ff_mediacodec_dec_receive(AVCodecContext *avctx, MediaCodecDecContext *s,
+                 }
+             }
+ 
++            if (s->dovi_enabled &&
++                (ret = mediacodec_dovi_attach(s, info.presentationTimeUs, frame)) < 0) {
++                av_frame_unref(frame);
++                return ret;
++            }
++
+             s->output_buffer_count++;
+             return 0;
+         } else {
+@@ -1172,6 +1339,7 @@ int ff_mediacodec_dec_close(AVCodecContext *avctx, MediaCodecDecContext *s)
+         }
+     }
+ 
++    mediacodec_dovi_uninit(s);
+     ff_mediacodec_dec_unref(s);
+ 
+     return 0;
+diff --git a/libavcodec/mediacodecdec_common.h b/libavcodec/mediacodecdec_common.h
+index 49feef1..2dc5440 100644
+--- a/libavcodec/mediacodecdec_common.h
++++ b/libavcodec/mediacodecdec_common.h
+@@ -32,8 +32,17 @@
+ #include "libavutil/pixfmt.h"
+ 
+ #include "avcodec.h"
++#include "dovi_rpu.h"
+ #include "mediacodec_wrapper.h"
+ 
++#define MEDIACODEC_DOVI_QUEUE_SIZE 64
++
++typedef struct MediaCodecDoviEntry {
++    int64_t pts;            ///< presentation time passed to MediaCodec, in us
++    AVBufferRef *metadata;  ///< AVDOVIMetadata
++    AVBufferRef *rpu;       ///< raw RPU payload (AV_FRAME_DATA_DOVI_RPU_BUFFER)
++} MediaCodecDoviEntry;
++
+ typedef struct MediaCodecDecContext {
+ 
+     AVCodecContext *avctx;
+@@ -81,6 +90,16 @@ typedef struct MediaCodecDecContext {
+     // codec name (set for Dolby Vision, whose profiles are not derivable from
+     // the AVCodecContext profile).
+     int profile_override;
++
++    /* Dolby Vision (HEVC): MediaCodec ignores the RPU NAL units, so they are
++     * parsed from the input packets and attached to the output frame with the
++     * same presentation time. */
++    int dovi_enabled;
++    DOVIContext dovi;
++    MediaCodecDoviEntry dovi_queue[MEDIACODEC_DOVI_QUEUE_SIZE];
++    unsigned dovi_queue_next;
++    uint8_t *dovi_rbsp;
++    unsigned dovi_rbsp_size;
+ } MediaCodecDecContext;
+ 
+ int ff_mediacodec_dec_init(AVCodecContext *avctx,
+@@ -101,6 +120,15 @@ int ff_mediacodec_dec_receive(AVCodecContext *avctx,
+ int ff_mediacodec_dec_flush(AVCodecContext *avctx,
+                             MediaCodecDecContext *s);
+ 
++/**
++ * Parse the Dolby Vision RPU of a new input packet (HEVC, Annex B), to be
++ * attached to the output frame with the same presentation time.
++ * Call once per packet, before handing it to ff_mediacodec_dec_send().
++ */
++int ff_mediacodec_dec_parse_dovi(AVCodecContext *avctx,
++                                 MediaCodecDecContext *s,
++                                 const AVPacket *pkt);
++
+ int ff_mediacodec_dec_close(AVCodecContext *avctx,
+                             MediaCodecDecContext *s);
+ 

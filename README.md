@@ -1,4 +1,39 @@
-# libmpv for Android
+# libmpv for Android, Synker's build
+
+libmpv for [Synker](https://github.com/Elbarae1921/synker)'s Android app, packaged
+as the `full-<abi>.jar` files that `media_kit_libs_android_video` downloads
+(`lib/<abi>/*.so`). A fork of
+[zeet2020/libmpv-android](https://github.com/zeet2020/libmpv-android), itself a fork
+of [edde746/libmpv-android](https://github.com/edde746/libmpv-android) and
+[jarnedemeulemeester/libmpv-android](https://github.com/jarnedemeulemeester/libmpv-android).
+Our changes go straight to `main`; the remote to merge from is zeet2020's (or
+edde746's) `main`.
+
+**What it is:** mpv 0.42.0 with libplacebo (`gpu-next`, Dolby Vision reshaping),
+FFmpeg 9.1 with every decoder, MediaCodec, dav1d and libdovi, for arm64-v8a,
+armeabi-v7a and x86_64, Android 8 (API 26) and later. GPLv3+ (see License below).
+
+**What this fork adds** to upstream's patches (Dolby Vision decoder selection and
+profile 7 conversion, `vo=mediacodec` with a subtitle surface, a BT.2020 PQ EGL
+surface, AudioTrack passthrough):
+
+| Patch | What |
+|---|---|
+| `ffmpeg/1001-mediacodec-dovi-rpu` | RPU attached to MediaCodec frames, so gpu-next reshapes profile 5 (from [vidzer](https://github.com/vidzer-app/libmpv-android-video-build)) |
+| `ffmpeg/1002-mediacodec-p010` | 10-bit output copied back with `mediacodec-copy` (vidzer) |
+| `ffmpeg/1003-mediacodec-stall-timeout` | A decoder that takes and gives nothing no longer spins under mpv's lock (vidzer) |
+| `ffmpeg/1004-mediacodec-dolby-vision-surface-only` | The `video/dolby-vision` decoder only when decoding to a Surface (`dolby_vision=-1`, the default) |
+| `mpv/1001-vo-change-refresh-seek` | A `vo` change restarts the decoder at a keyframe (vidzer) |
+
+Plus: libplacebo's C++ runtime linked statically (no `libc++_shared.so`),
+`buildscripts/bundle_media_kit.sh`, which packages the jars and builds
+`libmediakitandroidhelper.so` from
+[media-kit-android-helper](https://github.com/media-kit/media-kit-android-helper),
+and a CI that builds them and publishes a release for a tag
+`v<mpv version>-synker.<n>`.
+
+**Building locally:** `cd buildscripts && ./download.sh && ./patch.sh &&
+MPV_ARCHS="arm64" ./build.sh mpv && ./bundle_media_kit.sh`.
 
 Based on [mpv-android](https://github.com/mpv-android/mpv-android)
 

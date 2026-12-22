@@ -1,0 +1,78 @@
+Synker: open the video/dolby-vision decoder only when frames go to a Surface
+(mpv's hwdec=mediacodec, vo=mediacodec_embed). With mediacodec-copy the frames
+are rendered by mpv, which applies the RPU itself (1001), so the plain HEVC
+decoder is kept. dolby_vision becomes -1 (auto, the default), 0 or 1.
+
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index 0fb91f3..750c955 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -33,6 +33,7 @@
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/internal.h"
+ #include "libavutil/time.h"
++#include "libavutil/hwcontext_mediacodec.h"
+ 
+ #include "avcodec.h"
+ #include "codec_internal.h"
+@@ -51,6 +52,7 @@
+ #include "jni.h"
+ #include "mediacodec_wrapper.h"
+ #include "mediacodecdec_common.h"
++#include "mediacodec.h"
+ 
+ typedef struct MediaCodecContext {
+ 
+@@ -431,6 +433,32 @@ static int dv_probe_profile(AVCodecContext *avctx, const char *mime, int profile
+     return 1;
+ }
+ 
++/*
++ * Whether decoded frames will go to an Android Surface (zero-copy output, e.g.
++ * mpv's hwdec=mediacodec) rather than be copied back to memory. Only then can
++ * a "video/dolby-vision" decoder help: the display pipeline applies Dolby
++ * Vision. Copied-back frames from such a decoder are not usable by a renderer
++ * that applies the RPU itself (libplacebo), so the plain HEVC decoder is kept
++ * there and the RPU travels as frame side data instead.
++ */
++static int mediacodec_has_output_surface(AVCodecContext *avctx)
++{
++    if (avctx->hw_device_ctx) {
++        AVHWDeviceContext *device_ctx = (AVHWDeviceContext *)avctx->hw_device_ctx->data;
++        if (device_ctx->type == AV_HWDEVICE_TYPE_MEDIACODEC && device_ctx->hwctx) {
++            AVMediaCodecDeviceContext *hwctx = device_ctx->hwctx;
++            if (hwctx->surface || hwctx->native_window)
++                return 1;
++        }
++    }
++    if (avctx->hwaccel_context) {
++        AVMediaCodecContext *user_ctx = avctx->hwaccel_context;
++        if (user_ctx->surface)
++            return 1;
++    }
++    return 0;
++}
++
+ static void dolby_vision_override(AVCodecContext *avctx, FFAMediaFormat *format,
+                                   const char **mime, int *profile_override)
+ {
+@@ -669,6 +697,8 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+         ret = hevc_set_extradata(avctx, format);
+         if (ret < 0)
+             goto done;
++        if (s->dolby_vision < 0)
++            s->dolby_vision = mediacodec_has_output_surface(avctx);
+         if (s->dolby_vision || s->dv_p7_mode == DV_P7_STRIP)
+             dolby_vision_override(avctx, format, &codec_mime, &profile_override);
+         break;
+@@ -958,8 +988,8 @@ static const AVOption ff_mediacodec_vdec_options[] = {
+                    OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
+     { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",
+             OFFSET(operating_rate), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
+-    { "dolby_vision", "Prefer a Dolby Vision decoder for single-layer DV streams",
+-                      OFFSET(dolby_vision), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
++    { "dolby_vision", "Prefer a Dolby Vision decoder for DV streams (auto: only when decoding to a Surface)",
++                      OFFSET(dolby_vision), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
+     { "dv_p7_mode", "Dolby Vision profile 7 handling",
+                       OFFSET(dv_p7_mode), AV_OPT_TYPE_INT, {.i64 = DV_P7_AUTO}, 0, 3, VD, .unit = "dv_p7_mode" },
+         { "auto",    "native when advertised, else convert to 8.1, else base layer",

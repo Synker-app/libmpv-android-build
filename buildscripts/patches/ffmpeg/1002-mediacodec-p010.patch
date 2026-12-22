@@ -1,0 +1,95 @@
+Copy back COLOR_FormatYUVP010 (0x36) output. Without it 10-bit HEVC decoded
+with mediacodec-copy fails with "Output color format 0x36 is not supported"
+and falls back to software decoding. From vidzer-app's
+libmpv-android-video-build (mediacodec-p010.patch), unchanged.
+
+diff --git a/libavcodec/mediacodec_sw_buffer.c b/libavcodec/mediacodec_sw_buffer.c
+index 92428e8..6705b78 100644
+--- a/libavcodec/mediacodec_sw_buffer.c
++++ b/libavcodec/mediacodec_sw_buffer.c
+@@ -178,6 +178,34 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
+ 
+ 
+ 
++void ff_mediacodec_sw_buffer_copy_p010(AVCodecContext *avctx,
++                                       MediaCodecDecContext *s,
++                                       uint8_t *data,
++                                       size_t size,
++                                       FFAMediaCodecBufferInfo *info,
++                                       AVFrame *frame)
++{
++    const int bytes = 2;
++    const int width = FFALIGN(avctx->width, 2) * bytes;
++
++    for (int i = 0; i < 2; i++) {
++        const int height = i == 0 ? avctx->height : (avctx->height + 1) / 2;
++        const uint8_t *src = data + info->offset;
++        uint8_t *dst = frame->data[i];
++
++        if (i == 1)
++            src += s->slice_height * s->stride;
++        src += (i == 0 ? s->crop_top : s->crop_top / 2) * s->stride;
++        src += s->crop_left * bytes;
++
++        for (int j = 0; j < height; j++) {
++            memcpy(dst, src, FFMIN(width, frame->linesize[i]));
++            src += s->stride;
++            dst += frame->linesize[i];
++        }
++    }
++}
++
+ void ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar(AVCodecContext *avctx,
+                                                             MediaCodecDecContext *s,
+                                                             uint8_t *data,
+diff --git a/libavcodec/mediacodec_sw_buffer.h b/libavcodec/mediacodec_sw_buffer.h
+index 574fb52..2c02efe 100644
+--- a/libavcodec/mediacodec_sw_buffer.h
++++ b/libavcodec/mediacodec_sw_buffer.h
+@@ -45,6 +45,16 @@ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
+                                                      FFAMediaCodecBufferInfo *info,
+                                                      AVFrame *frame);
+ 
++/* COLOR_FormatYUVP010 (10-bit HEVC/VP9/AV1 in ByteBuffer mode): NV12 layout with
++ * 16-bit little-endian samples, the 10 bits in the high bits, i.e. AV_PIX_FMT_P010.
++ * stride and slice-height are in bytes / rows as for the 8-bit formats. */
++void ff_mediacodec_sw_buffer_copy_p010(AVCodecContext *avctx,
++                                       MediaCodecDecContext *s,
++                                       uint8_t *data,
++                                       size_t size,
++                                       FFAMediaCodecBufferInfo *info,
++                                       AVFrame *frame);
++
+ void ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar(AVCodecContext *avctx,
+                                                      MediaCodecDecContext *s,
+                                                      uint8_t *data,
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index f3dc0b3..5f90b2c 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -194,6 +194,7 @@ enum {
+     COLOR_FormatYUV420Planar                              = 0x13,
+     COLOR_FormatYUV420SemiPlanar                          = 0x15,
+     COLOR_FormatYCbYCr                                    = 0x19,
++    COLOR_FormatYUVP010                                   = 0x36,
+     COLOR_FormatAndroidOpaque                             = 0x7F000789,
+     COLOR_QCOM_FormatYUV420SemiPlanar                     = 0x7fa30c00,
+     COLOR_QCOM_FormatYUV420SemiPlanar32m                  = 0x7fa30c04,
+@@ -211,6 +212,7 @@ static const struct {
+ 
+     { COLOR_FormatYUV420Planar,                              AV_PIX_FMT_YUV420P },
+     { COLOR_FormatYUV420SemiPlanar,                          AV_PIX_FMT_NV12    },
++    { COLOR_FormatYUVP010,                                   AV_PIX_FMT_P010    },
+     { COLOR_QCOM_FormatYUV420SemiPlanar,                     AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420SemiPlanar32m,                  AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420PackedSemiPlanar64x32Tile2m8ka, AV_PIX_FMT_NV12    },
+@@ -496,6 +498,9 @@ static int mediacodec_wrap_sw_video_buffer(AVCodecContext *avctx,
+     case COLOR_QCOM_FormatYUV420SemiPlanar32m:
+         ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(avctx, s, data, size, info, frame);
+         break;
++    case COLOR_FormatYUVP010:
++        ff_mediacodec_sw_buffer_copy_p010(avctx, s, data, size, info, frame);
++        break;
+     case COLOR_TI_FormatYUV420PackedSemiPlanar:
+     case COLOR_TI_FormatYUV420PackedSemiPlanarInterlaced:
+         ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar(avctx, s, data, size, info, frame);

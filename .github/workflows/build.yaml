@@ -1,5 +1,10 @@
 name: Build libmpv-android
 
+# Synker: builds libmpv for the ABIs Flutter ships and packages it as media_kit
+# jars (buildscripts/bundle_media_kit.sh). A tag v* publishes a release with
+# the jars and their checksums. Upstream's AAR, its API 21 leg and its Maven
+# publishing are not built here.
+
 on:
   push:
     branches:
@@ -7,28 +12,17 @@ on:
     tags:
       - v*
   pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
-    name: Build (API ${{ matrix.api }})
+    name: Build
     runs-on: ubuntu-latest
-    # The default GITHUB_TOKEN is read-only here, which made every tag build
-    # fail at "Create release" with "Resource not accessible by integration".
     permissions:
       contents: write
-    # Two AARs from one source tree: the regular one, and a legacy one for
-    # Android 5.x devices (Fire OS 5 / discarded Fire TV hardware). A tag build
-    # attaches both to the same release, so consumers pin one version string.
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - api: 26
-            suffix: ""
-          - api: 21
-            suffix: "-legacy"
     env:
-      MPV_API_LEVEL: ${{ matrix.api }}
+      MPV_API_LEVEL: 26
+      MPV_ARCHS: armv7l arm64 x86_64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -37,8 +31,6 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v5
       - name: Symlink SDK
         working-directory: ./buildscripts
         run: |
@@ -52,17 +44,35 @@ jobs:
         run: ./patch.sh
       - name: Build
         working-directory: ./buildscripts
-        run: ./build.sh
-      # Both matrix jobs emit the same path, so name the asset before it leaves
-      # the runner — otherwise the two legs collide on the release.
-      - name: Rename AAR
-        run: mv ./libmpv/build/outputs/aar/libmpv-release.aar ./libmpv-release${{ matrix.suffix }}.aar
+        run: ./build.sh mpv
+      - name: Check the build
+        working-directory: ./buildscripts
+        run: |
+          # The decoders Synker relies on, the Dolby Vision patches, and
+          # libplacebo's Dolby Vision reshaping.
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            codec=prefix/$abi/lib/libavcodec.so
+            for want in truehd pgssub hevc_mediacodec av1_mediacodec libdav1d video/dolby-vision \
+                "Decoder accepts no input and outputs no frame"; do
+              strings $codec | grep -qF -- "$want" || { echo "$abi: '$want' missing from libavcodec"; exit 1; }
+            done
+            strings prefix/$abi/lib/libmpv.so | grep -q pl_shader_dovi_reshape || { echo "$abi: no Dolby Vision reshaping in libmpv"; exit 1; }
+          done
+      - name: Package media_kit jars
+        working-directory: ./buildscripts
+        run: ./bundle_media_kit.sh
+      - name: Collect debug symbols
+        working-directory: ./buildscripts
+        run: zip -q -r artifacts/debug-symbols.zip prefix/*/lib/*.so
       - uses: actions/upload-artifact@v4
         with:
-          name: libmpv-release${{ matrix.suffix }}.aar
-          path: ./libmpv-release${{ matrix.suffix }}.aar
+          name: media-kit-jars
+          path: ./buildscripts/artifacts/
       - name: Create release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: ./libmpv-release${{ matrix.suffix }}.aar
+          files: |
+            ./buildscripts/artifacts/full-*.jar
+            ./buildscripts/artifacts/checksums.txt
+            ./buildscripts/artifacts/debug-symbols.zip

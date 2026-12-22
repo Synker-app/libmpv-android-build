@@ -1,0 +1,34 @@
+Refresh the demuxer stream after a vo change instead of queueing a seek (the
+behaviour before mpv commit 9dd1a13747), so the new decoder starts at a
+keyframe. With a queued seek, Qualcomm's c2.qti.hevc.decoder got packets from
+the middle of a GOP after media_kit's vo switch, held them all, and the app
+stopped responding. From vidzer-app's libmpv-android-video-build
+(vo_change_refresh_seek.patch); applies to mpv 0.42.0 with an offset.
+
+diff --git a/player/command.c b/player/command.c
+index ab2b30c..ef9895e 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -8532,8 +8532,21 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+             reinit_video_chain(mpctx);
+         }
+ 
+-        if (track || filter_src)
++        // Vidzer: refresh the demuxer stream (the behavior before mpv commit
++        // 9dd1a13747) instead of queueing a seek. The new decoder then starts
++        // at the keyframe before the current position. With a queued seek it
++        // first gets the packets that are already buffered, from the middle of
++        // a GOP, and the seek only runs after them. Android's MediaCodec HEVC
++        // decoders (Qualcomm c2.qti.hevc.decoder, 4K) hold every such packet
++        // while waiting for a keyframe, run out of input slots and never
++        // output a frame. FFmpeg then spins with the core locked and the
++        // client API (called from the app's UI thread) blocks until ANR.
++        // media_kit switches vo twice right after the first frame on Android.
++        if (track && !filter_src) {
++            reselect_demux_stream(mpctx, track, true);
++        } else if (track || filter_src) {
+             queue_seek(mpctx, MPSEEK_RELATIVE, 0.0, MPSEEK_EXACT, 0);
++        }
+ 
+         mp_wakeup_core(mpctx);
+     }

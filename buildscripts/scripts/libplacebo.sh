@@ -23,4 +23,6 @@ DESTDIR="$prefix_dir" ninja -C $build install
 
 # add missing library for static linking
 # this isn't "-lstdc++" due to a meson bug: https://github.com/mesonbuild/meson/issues/11300
-${SED:-sed} '/^Libs:/ s|$| -lc++|' "$prefix_dir/lib/pkgconfig/libplacebo.pc" -i
+# Synker: the static C++ runtime, so libmpv.so needs no libc++_shared.so beside
+# it (a second copy from another Flutter plugin would clash in the APK).
+${SED:-sed} '/^Libs:/ s|$| -lc++_static -lc++abi|' "$prefix_dir/lib/pkgconfig/libplacebo.pc" -i

@@ -1,0 +1,77 @@
+When the decoder accepts no input and outputs no frame, give control back
+after 100ms instead of looping with zero timeouts while mpv holds its core
+lock (the app's calls into libmpv then block until an ANR). From vidzer-app's
+libmpv-android-video-build (mediacodec-stall-timeout.patch), rebased.
+
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index 26042db..0fb91f3 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -32,6 +32,7 @@
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/internal.h"
++#include "libavutil/time.h"
+ 
+ #include "avcodec.h"
+ #include "codec_internal.h"
+@@ -70,8 +71,19 @@ typedef struct MediaCodecContext {
+     // Per-packet Dolby Vision NAL filter selected at init (DV_FILTER_*).
+     int dv_filter;
+     int dv_filter_warned;
++
++    // A stall (see MEDIACODEC_STALL_TIMEOUT_US) was logged. Once per
++    // decoder: mpv keeps retrying the packet while the stall lasts.
++    int stall_logged;
+ } MediaCodecContext;
+ 
++/* How long mediacodec_receive_frame() waits for a decoder that neither
++ * accepts input nor produces output before giving control back (vidzer). */
++#define MEDIACODEC_STALL_TIMEOUT_US 100000
++/* Sleep between polls while the decoder has not output its first frame;
++ * ff_mediacodec_dec_receive() does not block then. */
++#define MEDIACODEC_STALL_POLL_US 2000
++
+ // Dolby Vision profile 7 packet filters: convert rewrites the RPU (UNSPEC62)
+ // to profile 8.1 and drops the enhancement layer (UNSPEC63); strip drops both.
+ #define DV_FILTER_NONE    0
+@@ -800,6 +812,7 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     MediaCodecContext *s = avctx->priv_data;
+     int ret;
+     ssize_t index;
++    int64_t stall_start = 0;
+ 
+     /* In delay_flush mode, wait until the user has released or rendered
+        all retained frames. */
+@@ -828,8 +841,30 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+                  * return EAGAIN, which violate the design.
+                  */
+                 if (ff_AMediaCodec_infoTryAgainLater(s->ctx->codec, index) &&
+-                    ret == AVERROR(EAGAIN))
++                    ret == AVERROR(EAGAIN)) {
++                    /* Vidzer: a decoder that holds all input buffers and never
++                     * outputs (e.g. waiting for a keyframe or parameter sets
++                     * it cannot get without more input) would keep us here
++                     * forever, with zero timeouts before the first frame.
++                     * The caller (mpv) holds its core lock meanwhile, and
++                     * every client API call blocks behind it. Give control
++                     * back after a while; mpv retries the packet later. */
++                    int64_t now = av_gettime_relative();
++                    if (!stall_start) {
++                        stall_start = now;
++                    } else if (now - stall_start >= MEDIACODEC_STALL_TIMEOUT_US) {
++                        if (!s->stall_logged) {
++                            av_log(avctx, AV_LOG_WARNING,
++                                   "Decoder accepts no input and outputs no frame, "
++                                   "retrying later\n");
++                            s->stall_logged = 1;
++                        }
++                        return AVERROR(EAGAIN);
++                    }
++                    if (!s->ctx->output_buffer_count)
++                        av_usleep(MEDIACODEC_STALL_POLL_US);
+                     continue;
++                }
+                 return ret;
+             }
+             s->ctx->current_input_buffer = index;

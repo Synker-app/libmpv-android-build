@@ -1,6 +1,6 @@
 # libmpv for Android, Synker's build
 
-libmpv for [Synker](https://github.com/Elbarae1921/synker)'s Android app, packaged
+libmpv for [Synker](https://github.com/Synker-app/synker)'s Android app, packaged
 as the `full-<abi>.jar` files that `media_kit_libs_android_video` downloads
 (`lib/<abi>/*.so`). A fork of
 [zeet2020/libmpv-android](https://github.com/zeet2020/libmpv-android), itself a fork

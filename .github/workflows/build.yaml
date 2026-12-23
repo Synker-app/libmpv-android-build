@@ -42,6 +42,9 @@ jobs:
       - name: Apply patches
         working-directory: ./buildscripts
         run: ./patch.sh
+      - name: Test the chroma repair
+        working-directory: ./buildscripts
+        run: ./tests/mstar_chroma.sh
       - name: Build
         working-directory: ./buildscripts
         run: ./build.sh mpv

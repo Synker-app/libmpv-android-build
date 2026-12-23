@@ -1,0 +1,113 @@
+Synker: repair the chroma that MStar/MediaTek television decoders (OMX.MS.*)
+leave out of 10-bit HEVC and VP9 frames copied back to memory: a green and
+magenta streak at the bottom right with mediacodec-copy. The vendor's library
+maps too little of the tiled frame at some heights (802-816, 1028-1040,
+1060-1072 and others) and reads the rest from another buffer. The last good
+line of chroma is repeated there instead; every other height, 8-bit video and
+other decoders are untouched. Measured on a Skyworth SW-22AE (Android 11);
+buildscripts/tests/mstar_chroma.sh checks the rule.
+
+diff --git a/libavcodec/mediacodec_sw_buffer.c b/libavcodec/mediacodec_sw_buffer.c
+index 6705b78..288c53a 100644
+--- a/libavcodec/mediacodec_sw_buffer.c
++++ b/libavcodec/mediacodec_sw_buffer.c
+@@ -36,6 +36,47 @@
+ #define QCOM_TILE_SIZE (QCOM_TILE_WIDTH * QCOM_TILE_HEIGHT)
+ #define QCOM_TILE_GROUP_SIZE (4 * QCOM_TILE_SIZE)
+ 
++/**
++ * MStar/MediaTek television decoders (OMX.MS.*) hand out 10-bit HEVC and VP9
++ * as 8-bit planar, detiled by the vendor's library from tiles of 32x16 samples
++ * that take 20 rows each (16 of high bits, 4 of low bits). The library maps
++ * align16(5/8 * coded height) of those rows for chroma, the coded height
++ * rounded up to 16, where the tiles take 20 for every 32 lines of picture.
++ * When that is short the end of the last row of tiles is read from beyond the
++ * mapping, which is another output buffer: its luma comes out as chroma, a
++ * green and magenta streak at the bottom right. Heights 802-816, 1028-1040 and
++ * 1060-1072 are such; 720, 800, 1080, 1608 and 2160 are not.
++ *
++ * What belongs there is not in the buffer, so repeat the last good line of
++ * chroma above it. At most 8 lines of 2/5 of the width; luma is always whole.
++ */
++static void fill_unmapped_chroma(AVCodecContext *avctx,
++                                 MediaCodecDecContext *s,
++                                 const uint8_t *data,
++                                 AVFrame *frame)
++{
++    const int coded_height = FFALIGN(s->slice_height, 16);
++    const int tile_row = (coded_height - 1) / 32;
++    const int mapped = FFALIGN(coded_height * 5 / 8, 16) - 20 * tile_row;
++    const int stride = (s->stride + 1) / 2;
++    const int width = FFALIGN(avctx->width, 2) / 2;
++    const int height = avctx->height / 2;
++    const int x = FFMAX((stride * mapped / 20 & ~15) - s->crop_left / 2, 0);
++    const int y = 16 * tile_row - s->crop_top / 2;
++
++    if (mapped <= 0 || mapped >= 20 || y < 1 || y >= height || x >= width)
++        return;
++
++    data += s->slice_height * s->stride;
++    for (int i = 1; i < 3; i++) {
++        const uint8_t *above = data + (16 * tile_row - 1) * stride + s->crop_left / 2 + x;
++
++        for (int j = y; j < height; j++)
++            memcpy(frame->data[i] + j * frame->linesize[i] + x, above, width - x);
++        data += (s->slice_height + 1) / 2 * stride;
++    }
++}
++
+ /**
+  * The code handling the various YUV color formats is taken from the
+  * GStreamer project.
+@@ -126,6 +167,9 @@ void ff_mediacodec_sw_buffer_copy_yuv420_planar(AVCodecContext *avctx,
+             }
+         }
+     }
++
++    if (s->short_chroma_mapping)
++        fill_unmapped_chroma(avctx, s, data + info->offset, frame);
+ }
+ 
+ void ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(AVCodecContext *avctx,
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index 5f90b2c..fd5d1ae 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -563,6 +563,7 @@ static int mediacodec_dec_parse_video_format(AVCodecContext *avctx, MediaCodecDe
+     int color_range = 0;
+     int color_standard = 0;
+     int color_transfer = 0;
++    int bit_depth = 0;
+     char *format = NULL;
+ 
+     if (!s->format) {
+@@ -596,6 +597,15 @@ static int mediacodec_dec_parse_video_format(AVCodecContext *avctx, MediaCodecDe
+         s->slice_height = s->height;
+     }
+ 
++    if (!strncmp(s->codec_name, "OMX.MS.", 7) &&
++        (avctx->codec_id == AV_CODEC_ID_HEVC || avctx->codec_id == AV_CODEC_ID_VP9)) {
++        /* 0 for a stream whose height is not a multiple of 8. */
++        AMEDIAFORMAT_GET_INT32(bit_depth, "vendor.vdecomx.bitdepth", 0);
++        s->short_chroma_mapping = bit_depth > 8 || !bit_depth &&
++            avctx->profile == (avctx->codec_id == AV_CODEC_ID_HEVC ?
++                               AV_PROFILE_HEVC_MAIN_10 : AV_PROFILE_VP9_2);
++    }
++
+     AMEDIAFORMAT_GET_INT32(s->color_format, "color-format", 1);
+     avctx->pix_fmt = mcdec_map_color_format(avctx, s, s->color_format);
+     if (avctx->pix_fmt == AV_PIX_FMT_NONE) {
+diff --git a/libavcodec/mediacodecdec_common.h b/libavcodec/mediacodecdec_common.h
+index 2dc5440..1a64175 100644
+--- a/libavcodec/mediacodecdec_common.h
++++ b/libavcodec/mediacodecdec_common.h
+@@ -77,6 +77,9 @@ typedef struct MediaCodecDecContext {
+     int crop_right;
+     int display_width;
+     int display_height;
++    /* 10-bit from an OMX.MS.* decoder: the end of its chroma may be missing,
++     * see fill_unmapped_chroma(). */
++    bool short_chroma_mapping;
+ 
+     uint64_t output_buffer_count;
+     ssize_t current_input_buffer;

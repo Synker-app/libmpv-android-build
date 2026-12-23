@@ -23,6 +23,7 @@ surface, AudioTrack passthrough):
 | `ffmpeg/1002-mediacodec-p010` | 10-bit output copied back with `mediacodec-copy` (vidzer) |
 | `ffmpeg/1003-mediacodec-stall-timeout` | A decoder that takes and gives nothing no longer spins under mpv's lock (vidzer) |
 | `ffmpeg/1004-mediacodec-dolby-vision-surface-only` | The `video/dolby-vision` decoder only when decoding to a Surface (`dolby_vision=-1`, the default) |
+| `ffmpeg/1005-mediacodec-mstar-chroma` | The chroma an MStar television decoder leaves out of 10-bit frames at some heights is filled from the line above, instead of showing as a green streak |
 | `mpv/1001-vo-change-refresh-seek` | A `vo` change restarts the decoder at a keyframe (vidzer) |
 
 Plus: libplacebo's C++ runtime linked statically (no `libc++_shared.so`),

@@ -10,7 +10,7 @@ Our changes go straight to `main`; the remote to merge from is zeet2020's (or
 edde746's) `main`.
 
 **What it is:** mpv 0.42.0 with libplacebo (`gpu-next`, Dolby Vision reshaping),
-FFmpeg 9.1 with every decoder, MediaCodec, dav1d and libdovi, for arm64-v8a,
+FFmpeg 9.1 with every decoder, MediaCodec, dav1d, libdovi and libxml2, for arm64-v8a,
 armeabi-v7a and x86_64, Android 8 (API 26) and later. GPLv3+ (see License below).
 
 **What this fork adds** to upstream's patches (Dolby Vision decoder selection and
@@ -26,7 +26,8 @@ surface, AudioTrack passthrough):
 | `ffmpeg/1005-mediacodec-mstar-chroma` | The chroma an MStar television decoder leaves out of 10-bit frames at some heights is filled from the line above, instead of showing as a green streak |
 | `mpv/1001-vo-change-refresh-seek` | A `vo` change restarts the decoder at a keyframe (vidzer) |
 
-Plus: libplacebo's C++ runtime linked statically (no `libc++_shared.so`),
+Plus: libxml2, which FFmpeg needs to open DASH (`.mpd`) addresses,
+libplacebo's C++ runtime linked statically (no `libc++_shared.so`),
 `buildscripts/bundle_media_kit.sh`, which packages the jars and builds
 `libmediakitandroidhelper.so` from
 [media-kit-android-helper](https://github.com/media-kit/media-kit-android-helper),

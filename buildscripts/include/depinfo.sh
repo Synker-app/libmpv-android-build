@@ -15,6 +15,7 @@ v_harfbuzz=15.2.0
 v_fribidi=1.0.18
 v_freetype=2.15.0
 v_mbedtls=3.6.8
+v_libxml2=2.15.4
 v_libplacebo=7.387.0
 v_libdovi=2.3.1
 v_dav1d=1.5.5
@@ -26,8 +27,9 @@ v_mpv=0.42.0
 # I would've used a dict but putting arrays in a dict is not a thing
 
 dep_mbedtls=()
+dep_libxml2=()
 dep_dav1d=()
-dep_ffmpeg=(mbedtls dav1d libdovi)
+dep_ffmpeg=(mbedtls libxml2 dav1d libdovi)
 dep_freetype2=()
 dep_fribidi=()
 dep_harfbuzz=()

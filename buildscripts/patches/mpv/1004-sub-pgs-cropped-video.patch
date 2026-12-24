@@ -1,0 +1,89 @@
+diff --git a/sub/sd_lavc.c b/sub/sd_lavc.c
+index ce9416e..cacb528 100644
+--- a/sub/sd_lavc.c
++++ b/sub/sd_lavc.c
+@@ -15,6 +15,7 @@
+  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+  */
+ 
++#include <limits.h>
+ #include <stdlib.h>
+ #include <assert.h>
+ #include <math.h>
+@@ -551,7 +552,26 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res d,
+         h = MPMAX(priv->video_params.h, current->src_h);
+     }
+ 
+-    if (shared_opts->sub_pos[sd->order] != 100.0f && shared_opts->ass_style_override[sd->order]) {
++    // A Blu-ray subtitle is placed on the disc's full frame, black bars
++    // included. If the bars were cropped off the video, restore that frame
++    // around it instead of shrinking it to the height of what is left.
++    bool cropped = false;
++    int frame_h = 0; // the restored frame's height on the screen
++    if (video_par == -1 && !opts->stretch_image_subs && d.display_par > 0) {
++        int vidw = d.w - d.ml - d.mr;
++        int vidh = d.h - d.mt - d.mb;
++        int bars = lrint(vidw * (double)h / (w * d.display_par)) - vidh;
++        if (bars > 0) {
++            cropped = true;
++            frame_h = vidh + bars;
++            d.mt -= bars / 2;
++            d.mb -= bars - bars / 2;
++        }
++    }
++
++    if (!cropped && shared_opts->sub_pos[sd->order] != 100.0f &&
++        shared_opts->ass_style_override[sd->order])
++    {
+         float offset = (100.0f - shared_opts->sub_pos[sd->order]) / 100.0f * h;
+ 
+         for (int n = 0; n < res->num_parts; n++) {
+@@ -570,6 +590,48 @@ static struct sub_bitmaps *get_bitmaps(struct sd *sd, struct mp_osd_res d,
+ 
+     osd_rescale_bitmaps(res, w, h, d, video_par);
+ 
++    if (cropped) {
++        // The bars may not fit on the screen: move what was in them inside.
++        // Parts in the same half of the frame move by the same amount, so that
++        // lines do not overlap; each half moves on its own, so that dialogue
++        // moved up does not push a sign at the top off the screen.
++        // sub-pos comes after that and moves the lower half only, as above.
++        // Before it, this would undo the part of the move that is off screen.
++        bool style = shared_opts->ass_style_override[sd->order];
++        double grow = style ? (shared_opts->sub_scale[sd->order] - 1.0) / 2 : 0;
++        int offset = style ? lrint((100.0 - shared_opts->sub_pos[sd->order]) /
++                                   100.0 * MPMIN(frame_h, d.h)) : 0;
++        int mid = d.mt + frame_h / 2;
++        int shifts[2] = {0};
++        for (int half = 0; half < 2; half++) {
++            int top = INT_MAX, bottom = INT_MIN;
++            for (int n = 0; n < res->num_parts; n++) {
++                struct sub_bitmap *sub = &res->parts[n];
++                if ((sub->y >= mid) != half)
++                    continue;
++                // The size sub-scale gives it below.
++                int extra = ceil(sub->dh * grow);
++                top = MPMIN(top, sub->y - extra);
++                bottom = MPMAX(bottom, sub->y + sub->dh + extra);
++            }
++            if (top > bottom)
++                continue;
++            int shift = 0;
++            for (int pass = 0; pass <= half; pass++) {
++                if (pass)
++                    shift -= offset;
++                if (bottom + shift > d.h) {
++                    shift = d.h - bottom;
++                } else if (top + shift < 0) {
++                    shift = MPMIN(-top, d.h - bottom);
++                }
++            }
++            shifts[half] = shift;
++        }
++        for (int n = 0; n < res->num_parts; n++)
++            res->parts[n].y += shifts[res->parts[n].y >= mid];
++    }
++
+     if (shared_opts->sub_scale[sd->order] != 1.0 && shared_opts->ass_style_override[sd->order]) {
+         for (int n = 0; n < res->num_parts; n++) {
+             struct sub_bitmap *sub = &res->parts[n];

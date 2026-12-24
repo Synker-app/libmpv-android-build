@@ -25,6 +25,9 @@ surface, AudioTrack passthrough):
 | `ffmpeg/1004-mediacodec-dolby-vision-surface-only` | The `video/dolby-vision` decoder only when decoding to a Surface (`dolby_vision=-1`, the default) |
 | `ffmpeg/1005-mediacodec-mstar-chroma` | The chroma an MStar television decoder leaves out of 10-bit frames at some heights is filled from the line above, instead of showing as a green streak |
 | `mpv/1001-vo-change-refresh-seek` | A `vo` change restarts the decoder at a keyframe (vidzer) |
+| `mpv/1002-vo-mediacodec-no-lookahead` | `vo=mediacodec` no longer decodes one frame ahead: each waiting frame holds one of the decoder's few buffers, which cost 4K AV1 about 20 frames in 20s on a television. Only the lookahead: unlike `video-latency-hacks`, seeks still wait for their first frame, and unlike `VO_CAP_NORETAIN`, subtitles are still redrawn while paused |
+| `mpv/1003-vo-mediacodec-clear-osd-surface` | `vo=mediacodec` clears its subtitle surface when it closes, so the last subtitle does not stay on the screen |
+| `mpv/1004-sub-pgs-cropped-video` | PGS keeps its size and place on a film whose black bars were cropped off (from [libmpv-darwin-build](https://github.com/Synker-app/libmpv-darwin-build), where it is `mpv-pgs-cropped-video`) |
 
 Plus: libxml2, which FFmpeg needs to open DASH (`.mpd`) addresses,
 libplacebo's C++ runtime linked statically (no `libc++_shared.so`),

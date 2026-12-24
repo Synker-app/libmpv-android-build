@@ -1,0 +1,21 @@
+Synker: tell MediaCodec the film's frame rate ("frame-rate"), when it is known.
+FFmpeg never did, and an H.264 stream need not say it either (no timing info in
+its SPS). MStar television decoders then guess, "Enter FrameRate Guess Mode 2" in
+logcat, and sometimes guess wrong when a decoder opens: a 24fps film loses 60% of
+its frames inside the decoder, unseen by every counter outside it. Measured on a
+Skyworth SW-22AE (Android 11). ExoPlayer sets the same key. The rate comes from
+mpv (mpv/1005).
+
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index 750c955..257abba 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -784,6 +784,8 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+         ff_AMediaFormat_setInt32(format, "width", avctx->width);
+         ff_AMediaFormat_setInt32(format, "height", avctx->height);
++        if (avctx->framerate.num > 0 && avctx->framerate.den > 0)
++            ff_AMediaFormat_setFloat(format, "frame-rate", av_q2d(avctx->framerate));
+     } else {
+         ff_AMediaFormat_setInt32(format, "channel-count", avctx->ch_layout.nb_channels);
+         ff_AMediaFormat_setInt32(format, "sample-rate", avctx->sample_rate);

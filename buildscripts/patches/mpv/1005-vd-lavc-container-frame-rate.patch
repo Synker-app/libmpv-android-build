@@ -1,0 +1,20 @@
+Synker: give the decoder the container's frame rate, where the codec parameters
+have none (always, for Matroska). FFmpeg's MediaCodec decoder passes it on to
+Android (ffmpeg/1006).
+
+diff --git a/video/decode/vd_lavc.c b/video/decode/vd_lavc.c
+index 2eb9933..6ea0c2b 100644
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -867,6 +867,11 @@ static void init_avctx(struct mp_filter *vd)
+         goto error;
+     }
+ 
++    // The container's frame rate, for decoders that ask for one: MediaCodec
++    // has no other way to know it if the stream does not say.
++    if (avctx->framerate.num <= 0 && c->fps > 0)
++        avctx->framerate = av_d2q(c->fps, 1000000);
++
+ #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+     if (avctx->width > 8192 || avctx->height > 8192) {
+         MP_ERR(vd, "Frame size too big %" PRIu32 "x%" PRIu32 ".\n", avctx->width, avctx->height);

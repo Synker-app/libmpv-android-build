@@ -57,7 +57,7 @@ jobs:
           for abi in arm64-v8a armeabi-v7a x86_64; do
             codec=prefix/$abi/lib/libavcodec.so
             for want in truehd pgssub hevc_mediacodec av1_mediacodec libdav1d video/dolby-vision \
-                "Decoder accepts no input and outputs no frame"; do
+                "Decoder accepts no input and outputs no frame" frame-rate; do
               strings $codec | grep -qF -- "$want" || { echo "$abi: '$want' missing from libavcodec"; exit 1; }
             done
             for want in "Apple HTTP Live Streaming" "Dynamic Adaptive Streaming over HTTP"; do

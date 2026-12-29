@@ -1,0 +1,46 @@
+Synker: when the output refuses passthrough, carry on with decoded sound.
+ao_filter had already asked the filter chain for a frame when the chain was
+reset for the new decoder. The chain forgot the request and ao_filter did not,
+so it never asked again, no output was opened, and playback stood at its start
+until a seek. The same on an output reload (an HDMI route change).
+Still in mpv's master on 2026-12-29.
+
+diff --git a/player/audio.c b/player/audio.c
+index 553873b..0e5c442 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -104,6 +104,16 @@ fail:
+     return -1;
+ }
+ 
++// Reset the filter chain for a new AO or decoder. ao_filter reads from it and
++// has to forget with it: a request it made before would be lost in the chain,
++// and it would wait for the answer until the next seek.
++static void reset_output_chain(struct ao_chain *ao_c)
++{
++    mp_output_chain_reset_harder(ao_c->filter);
++    mp_filter_reset(ao_c->ao_filter);
++    mp_filter_wakeup(ao_c->ao_filter);
++}
++
+ int reinit_audio_filters(struct MPContext *mpctx)
+ {
+     struct ao_chain *ao_c = mpctx->ao_chain;
+@@ -476,7 +486,7 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
+             if (!mp_decoder_wrapper_reinit(ao_c->track->dec))
+                 goto init_error;
+             reset_audio_state(mpctx);
+-            mp_output_chain_reset_harder(ao_c->filter);
++            reset_output_chain(ao_c);
+             mp_wakeup_core(mpctx); // reinit with new format next time
+             return 0;
+         }
+@@ -797,7 +807,7 @@ void reload_audio_output(struct MPContext *mpctx)
+ 
+     if (ao_c) {
+         reset_audio_state(mpctx);
+-        mp_output_chain_reset_harder(ao_c->filter);
++        reset_output_chain(ao_c);
+     }
+ 
+     // Whether we can use spdif might have changed. If we failed to use spdif

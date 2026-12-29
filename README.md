@@ -30,6 +30,7 @@ surface, AudioTrack passthrough):
 | `mpv/1003-vo-mediacodec-clear-osd-surface` | `vo=mediacodec` clears its subtitle surface when it closes, so the last subtitle does not stay on the screen |
 | `mpv/1004-sub-pgs-cropped-video` | PGS keeps its size and place on a film whose black bars were cropped off (from [libmpv-darwin-build](https://github.com/Synker-app/libmpv-darwin-build), where it is `mpv-pgs-cropped-video`) |
 | `mpv/1005-vd-lavc-container-frame-rate` | The decoder is given the container's frame rate, which `ffmpeg/1006` passes on |
+| `mpv/1006-audio-passthrough-fallback` | When the audio output refuses Dolby or DTS passthrough, playback carries on with decoded sound. mpv froze at the start until a seek |
 
 Plus: libxml2, which FFmpeg needs to open DASH (`.mpd`) addresses,
 libplacebo's C++ runtime linked statically (no `libc++_shared.so`),

@@ -1,8 +1,9 @@
 Synker: when the output refuses passthrough, carry on with decoded sound.
 ao_filter had already asked the filter chain for a frame when the chain was
 reset for the new decoder. The chain forgot the request and ao_filter did not,
-so it never asked again, no output was opened, and playback stood at its start
-until a seek. The same on an output reload (an HDMI route change).
+so it never asked again, and no output was opened until a seek: playback stood
+at its start. On an output reload mid-film (an HDMI route change) the picture
+went on in silence.
 Still in mpv's master on 2026-12-29.
 
 diff --git a/player/audio.c b/player/audio.c

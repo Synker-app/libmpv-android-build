@@ -1,0 +1,63 @@
+Synker: read and decode the Dolby Vision enhancement layer (profile 7) only for
+a VO that composes it with the picture, which is gpu-next alone. mpv 0.42 opened
+a second HEVC decoder for every VO and held the main picture back until both had
+a frame. Under vo=mediacodec that decoder cannot have the surface, and the
+frames held back are the first decoder's few output buffers: a 24 fps film ran
+unevenly and took about 2 s to seek. The layer's data still reaches the main
+decoder, so FFmpeg's profile 7 to 8.1 conversion is unchanged.
+See https://github.com/mpv-player/mpv/issues/18937.
+
+diff --git a/player/loadfile.c b/player/loadfile.c
+index d4427df..3a8e33a 100644
+--- a/player/loadfile.c
++++ b/player/loadfile.c
+@@ -1665,8 +1665,21 @@ void update_vo_chain_el_pair(struct MPContext *mpctx)
+     if (!mpctx->vo_chain || !mpctx->vo_chain->filter)
+         return;
+     struct track *track = mpctx->current_track[0][STREAM_VIDEO];
+-    mp_output_chain_set_el_stream(mpctx->vo_chain->filter,
+-        track ? sh_stream_dependent_sibling(track->stream) : NULL);
++    struct sh_stream *el = track ? sh_stream_dependent_sibling(track->stream) : NULL;
++    if (el) {
++        // Synker: only for a VO that composes the layer. Decoding it anyway
++        // takes a second hardware decoder, and pairing holds back frames that
++        // are the first decoder's few output buffers (vo_mediacodec).
++        bool use = mpctx->vo_chain->vo->driver->caps & VO_CAP_ENHANCEMENT_LAYER;
++        // The demuxer selects the layer along with the base stream. Its packets
++        // must not be queued if nothing is going to read them.
++        if (demux_stream_is_selected(el) != use) {
++            demuxer_select_track(track->demuxer, el, get_current_time(mpctx), use);
++        }
++        if (!use)
++            el = NULL;
++    }
++    mp_output_chain_set_el_stream(mpctx->vo_chain->filter, el);
+ }
+ 
+ void update_lavfi_complex(struct MPContext *mpctx)
+diff --git a/video/out/vo.h b/video/out/vo.h
+index 1df687d..ac48569 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -208,6 +208,9 @@ enum {
+     // Frames are scarce decoder buffers: the player must not decode ahead of
+     // the one it is about to queue (vo_mediacodec).
+     VO_CAP_NOLOOKAHEAD  = 1 << 16,
++    // VO composes mp_image.enhancement_layer with the picture. For any other,
++    // the player does not read or decode that layer.
++    VO_CAP_ENHANCEMENT_LAYER = 1 << 17,
+ };
+ 
+ enum {
+diff --git a/video/out/vo_gpu_next.c b/video/out/vo_gpu_next.c
+index b6d6930..e0a7117 100644
+--- a/video/out/vo_gpu_next.c
++++ b/video/out/vo_gpu_next.c
+@@ -3023,6 +3023,7 @@ const struct vo_driver video_out_gpu_next = {
+     .caps = VO_CAP_ROTATE90 |
+             VO_CAP_FILM_GRAIN |
+             VO_CAP_VFLIP |
++            VO_CAP_ENHANCEMENT_LAYER |
+             0x0,
+     .preinit = preinit,
+     .query_format = query_format,

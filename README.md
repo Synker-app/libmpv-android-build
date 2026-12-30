@@ -31,6 +31,7 @@ surface, AudioTrack passthrough):
 | `mpv/1004-sub-pgs-cropped-video` | PGS keeps its size and place on a film whose black bars were cropped off (from [libmpv-darwin-build](https://github.com/Synker-app/libmpv-darwin-build), where it is `mpv-pgs-cropped-video`) |
 | `mpv/1005-vd-lavc-container-frame-rate` | The decoder is given the container's frame rate, which `ffmpeg/1006` passes on |
 | `mpv/1006-audio-passthrough-fallback` | When the audio output refuses Dolby or DTS passthrough, playback carries on with decoded sound. mpv stood still at the start, or went on in silence mid-film, until a seek |
+| `mpv/1007-dovi-enhancement-layer-only-where-composed` | The Dolby Vision enhancement layer (profile 7) is read and decoded only for `gpu-next`, which composes it. mpv 0.42 opened a second decoder for every output and paired its frames with the picture, so `vo=mediacodec` ran unevenly and took about 2s to seek back ([mpv issue 18937](https://github.com/mpv-player/mpv/issues/18937)) |
 
 Plus: libxml2, which FFmpeg needs to open DASH (`.mpd`) addresses,
 libplacebo's C++ runtime linked statically (no `libc++_shared.so`),

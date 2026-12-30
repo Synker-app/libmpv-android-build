@@ -8,10 +8,10 @@ decoder, so FFmpeg's profile 7 to 8.1 conversion is unchanged.
 See https://github.com/mpv-player/mpv/issues/18937.
 
 diff --git a/player/loadfile.c b/player/loadfile.c
-index d4427df..3a8e33a 100644
+index d4427df..3c80077 100644
 --- a/player/loadfile.c
 +++ b/player/loadfile.c
-@@ -1665,8 +1665,21 @@ void update_vo_chain_el_pair(struct MPContext *mpctx)
+@@ -1665,8 +1665,28 @@ void update_vo_chain_el_pair(struct MPContext *mpctx)
      if (!mpctx->vo_chain || !mpctx->vo_chain->filter)
          return;
      struct track *track = mpctx->current_track[0][STREAM_VIDEO];
@@ -26,6 +26,13 @@ index d4427df..3a8e33a 100644
 +        // The demuxer selects the layer along with the base stream. Its packets
 +        // must not be queued if nothing is going to read them.
 +        if (demux_stream_is_selected(el) != use) {
++            // Selecting the layer issues a refresh seek, which would resume the
++            // base stream where it was last read. Refresh that stream first, so
++            // both start at the keyframe. Otherwise the refresh after a VO
++            // change stops the resuming halfway, the base stream's packets no
++            // longer count as ordered, and every later refresh seek is refused.
++            if (use)
++                reselect_demux_stream(mpctx, track, true);
 +            demuxer_select_track(track->demuxer, el, get_current_time(mpctx), use);
 +        }
 +        if (!use)

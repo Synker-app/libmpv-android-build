@@ -1,0 +1,21 @@
+Synker: give the Dolby Vision enhancement layer's packets (profile 7) the
+position of the picture packet they were split from. They had none, and in MKV,
+which stores no DTS, nothing else says that they are in order. demux.c then
+refuses a refresh seek for every stream ("can't issue refresh seek"), so under
+gpu-next a newly chosen audio track stayed silent until the demuxer reached
+data it had not read yet, 8 s or more. MP4 has a DTS and was not affected.
+
+diff --git a/demux/dovi_split.c b/demux/dovi_split.c
+index 3b93288..75b2a31 100644
+--- a/demux/dovi_split.c
++++ b/demux/dovi_split.c
+@@ -198,6 +198,9 @@ struct demux_packet *mp_dovi_split_dispatch(struct mp_dovi_split *s,
+         dp->dts = bl_dp->dts;
+         dp->duration = bl_dp->duration;
+         dp->keyframe = bl_dp->keyframe;
++        // Synker: and its position. Without one the layer's packets do not count
++        // as ordered (MKV has no DTS either), and every refresh seek is refused.
++        dp->pos = bl_dp->pos;
+         dp->stream = s->el->index;
+     }
+     av_packet_unref(s->staging);

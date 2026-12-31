@@ -32,6 +32,8 @@ surface, AudioTrack passthrough):
 | `mpv/1005-vd-lavc-container-frame-rate` | The decoder is given the container's frame rate, which `ffmpeg/1006` passes on |
 | `mpv/1006-audio-passthrough-fallback` | When the audio output refuses Dolby or DTS passthrough, playback carries on with decoded sound. mpv stood still at the start, or went on in silence mid-film, until a seek |
 | `mpv/1007-dovi-enhancement-layer-only-where-composed` | The Dolby Vision enhancement layer (profile 7) is read and decoded only for `gpu-next`, which composes it. mpv 0.42 opened a second decoder for every output and paired its frames with the picture, so `vo=mediacodec` ran unevenly and took about 2s to seek back ([mpv issue 18937](https://github.com/mpv-player/mpv/issues/18937)) |
+| `mpv/1008-dovi-enhancement-layer-packet-position` | The Dolby Vision enhancement layer's packets carry the position of the picture packet they came from. Without one, a profile 7 film in an MKV refused every refresh seek under `gpu-next`, and a newly chosen audio track stayed silent for 8s or more |
+| `mpv/1009-refresh-seek-single-stream` | Reading the only selected stream again after a `vo` change drops its queued packets first. They were kept, so a profile 7 film without sound could refuse later refresh seeks, coming back from HOME on `gpu-next` |
 
 Plus: libxml2, which FFmpeg needs to open DASH (`.mpd`) addresses,
 libplacebo's C++ runtime linked statically (no `libc++_shared.so`),

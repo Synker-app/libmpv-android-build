@@ -1,0 +1,27 @@
+Synker: when the only selected stream is refreshed (demuxer_refresh_track, after
+a VO change), drop its queued packets before reading them again, as is already
+done when other streams are selected. They were kept, the packets read again
+were appended after them, and the stream no longer counted as ordered, so every
+later refresh seek was refused ("can't issue refresh seek"). Seen on a Dolby
+Vision profile 7 film without sound, coming back from HOME on gpu-next: the
+enhancement layer is selected right after the picture is refreshed.
+
+diff --git a/demux/demux.c b/demux/demux.c
+index 296993b..a463379 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -4242,6 +4242,14 @@ static void initiate_refresh_seek(struct demux_internal *in,
+         }
+ 
+         start_ts -= 1.0; // small offset to get correct overlap
++    } else {
++        // Synker: a stream that was selected all along (demuxer_refresh_track)
++        // still has its packets. Those read again would be appended to them,
++        // the stream would no longer count as ordered, and every later refresh
++        // seek would be refused.
++        ds_clear_reader_queue_state(stream);
++        clear_queue(stream->queue);
++        update_seek_ranges(in->current_range);
+     }
+ 
+     MP_VERBOSE(in, "refresh seek to %f\n", start_ts);

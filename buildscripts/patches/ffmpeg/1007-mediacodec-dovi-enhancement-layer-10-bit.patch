@@ -1,0 +1,26 @@
+Synker: ask for 10-bit output (COLOR_FormatYUVP010) when decoding a Dolby
+Vision enhancement layer to memory. c2.mtk.hevc.decoder offers it but returns 8
+bits unless asked, which ruins the small differences the layer holds. Only for
+the layer: asked for everywhere, an HDR10 film on the television's default
+output went from 0.50x to 0.30x of its speed.
+
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index fd5d1ae..0c441aa 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -1039,6 +1039,15 @@ int ff_mediacodec_dec_init(AVCodecContext *avctx, MediaCodecDecContext *s,
+     if (ret < 0)
+         goto fail;
+ 
++#if CONFIG_DOVI_RPUDEC
++    /* A Dolby Vision enhancement layer holds small differences in 10 bits. Left
++     * to choose, a decoder may return 8 (c2.mtk.hevc.decoder), which ruins
++     * them. Only asked for here: 10 bits double what is copied back. */
++    if (!s->surface && s->dovi_enabled &&
++        s->dovi.cfg.el_present_flag && !s->dovi.cfg.bl_present_flag)
++        ff_AMediaFormat_setInt32(format, "color-format", COLOR_FormatYUVP010);
++#endif
++
+     status = ff_AMediaCodec_configure(s->codec, format, s->surface, NULL, 0);
+     if (status < 0) {
+         char *desc = ff_AMediaFormat_toString(format);

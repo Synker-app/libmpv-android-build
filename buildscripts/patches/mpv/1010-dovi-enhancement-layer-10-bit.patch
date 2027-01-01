@@ -1,0 +1,76 @@
+Synker: give the Dolby Vision enhancement layer's decoder the configuration
+record, and drop a layer that comes back in 8 bits.
+
+The layer dovi_split separates from a profile 7 film was a bare HEVC stream to
+its decoder, which could not ask the hardware for 10 bits (ffmpeg/1007). The
+television's decoder returned 8. The renderer reads the layer as 10-bit codes
+around 512, so every pixel got the largest correction there is: wrong colours
+over the whole picture, and nothing of what the layer holds.
+
+diff --git a/demux/dovi_split.c b/demux/dovi_split.c
+index 75b2a31..b07cec8 100644
+--- a/demux/dovi_split.c
++++ b/demux/dovi_split.c
+@@ -116,6 +116,9 @@ struct mp_dovi_split *mp_dovi_split_create(struct demuxer *demuxer,
+         el->codec->dv_el_present = cfg->el_present_flag;
+         break;
+     }
++    // The decoder learns from the configuration record that this is an
++    // enhancement layer. Owned by the BSF, which lives as long as the demuxer.
++    el->codec->lav_codecpar = s->bsf->par_out;
+     el->title = talloc_strdup(el, "Dolby Vision enhancement layer");
+     el->dependent_track = true;
+ 
+diff --git a/filters/f_enhancement_pair.c b/filters/f_enhancement_pair.c
+index 7b74d10..d7b5d22 100644
+--- a/filters/f_enhancement_pair.c
++++ b/filters/f_enhancement_pair.c
+@@ -23,6 +23,7 @@
+ #include "f_decoder_wrapper.h"
+ #include "f_enhancement_pair.h"
+ #include "filter_internal.h"
++#include "video/img_format.h"
+ #include "video/mp_image.h"
+ 
+ // PTS-match tolerance, in seconds.
+@@ -44,6 +45,7 @@ struct priv {
+     bool bl_eof;
+     bool el_eof;
+     bool el_seen;
++    bool warned_shallow;
+ };
+ 
+ static int pts_cmp(double a, double b)
+@@ -115,6 +117,23 @@ static void inherit_dovi_from_el(struct mp_image *bl, struct mp_image *el)
+     bl->params.color.hdr.avg_pq_y = el->params.color.hdr.avg_pq_y;
+ }
+ 
++// The residual is stored as 10-bit codes around a midpoint. A hardware decoder
++// that returns 8 bits loses it, and the renderer would read what is left as a
++// large correction of every pixel.
++static bool el_too_shallow(struct mp_filter *f, struct mp_image *el)
++{
++    struct priv *p = f->priv;
++    struct mp_imgfmt_desc desc = mp_imgfmt_get_desc(el->imgfmt);
++    if (!desc.comps[0].size || desc.comps[0].size >= 10)
++        return false;
++    if (!p->warned_shallow) {
++        MP_WARN(f, "The decoder returns the enhancement layer in %d bits; "
++                "rendering base layer only.\n", desc.comps[0].size);
++        p->warned_shallow = true;
++    }
++    return true;
++}
++
+ static void pair_process(struct mp_filter *f)
+ {
+     struct priv *p = f->priv;
+@@ -152,7 +171,7 @@ static void pair_process(struct mp_filter *f)
+             struct mp_image *el = take_head(&p->el_pending, &p->num_el_pending);
+             take_head(&p->bl_pending, &p->num_bl_pending);
+             inherit_dovi_from_el(bl, el);
+-            if (bl->params.no_enhancement_layer) {
++            if (bl->params.no_enhancement_layer || el_too_shallow(f, el)) {
+                 talloc_free(el);
+             } else {
+                 bl->enhancement_layer = el;

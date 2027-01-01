@@ -1,0 +1,294 @@
+Synker: keep HDR10+ metadata from an HEVC decoder whose frames are copied to
+memory, and put it on those frames instead. c2.mtk.hevc.decoder (Sony Bravia)
+tone maps such frames with it and says nothing: an orange logo came back deep
+red, luma 65 where the film holds 107, about four frames late. Without it the
+decoder is as slow as with other 4K HDR films. Decoding to a Surface is
+unchanged.
+
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -33,6 +33,7 @@
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/internal.h"
+ #include "libavutil/time.h"
++#include "libavutil/hdr_dynamic_metadata.h"
+ #include "libavutil/hwcontext_mediacodec.h"
+ 
+ #include "avcodec.h"
+@@ -642,6 +643,114 @@
+     pkt->buf = buf;
+     pkt->data = out;
+     pkt->size = out_size;
++    return 0;
++}
++#endif
++
++#if CONFIG_HEVC_MEDIACODEC_DECODER
++/* The next byte of a NAL unit's payload, without the emulation prevention. */
++static int sei_next_byte(const uint8_t **p, const uint8_t *end, int *zeros)
++{
++    if (*zeros >= 2 && *p < end && **p == 3) {
++        (*p)++;
++        *zeros = 0;
++    }
++    if (*p >= end)
++        return -1;
++    *zeros = **p ? 0 : *zeros + 1;
++    return *(*p)++;
++}
++
++/* The payload type byte of the HDR10+ message in a prefix SEI NAL unit (from
++ * its header to end), or NULL. The metadata goes to data, its size (0 if it is
++ * too large) to data_size. */
++static const uint8_t *sei_find_hdr10plus(const uint8_t *p, const uint8_t *end,
++                                         uint8_t data[AV_HDR_PLUS_MAX_PAYLOAD_SIZE],
++                                         int *data_size)
++{
++    /* ITU-T T.35: USA, Samsung, SMPTE 2094-40, application identifier 4 */
++    static const uint8_t t35[6] = { 0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04 };
++    int zeros = 0;
++
++    if (end - p < 2)
++        return NULL;
++    p += 2;
++
++    while (end - p > 2) { /* more than the trailing bits */
++        const uint8_t *type_pos;
++        int type = 0, size = 0, match = 1, b;
++
++        do {
++            type_pos = p;
++            if ((b = sei_next_byte(&p, end, &zeros)) < 0)
++                return NULL;
++            type += b;
++        } while (b == 0xFF);
++        do {
++            if ((b = sei_next_byte(&p, end, &zeros)) < 0)
++                return NULL;
++            size += b;
++        } while (b == 0xFF);
++
++        for (int i = 0; i < size; i++) {
++            if ((b = sei_next_byte(&p, end, &zeros)) < 0)
++                return NULL;
++            if (i < FF_ARRAY_ELEMS(t35))
++                match &= b == t35[i];
++            else if (i - FF_ARRAY_ELEMS(t35) < AV_HDR_PLUS_MAX_PAYLOAD_SIZE)
++                data[i - FF_ARRAY_ELEMS(t35)] = b;
++        }
++        /* 16: an unregistered message starts with a UUID of that size */
++        if (type == 4 && size >= 16 && match) {
++            size -= FF_ARRAY_ELEMS(t35);
++            *data_size = size <= AV_HDR_PLUS_MAX_PAYLOAD_SIZE ? size : 0;
++            return type_pos;
++        }
++    }
++    return NULL;
++}
++
++/*
++ * Hide HDR10+ metadata from a decoder whose frames are copied to memory.
++ * c2.mtk.hevc.decoder (Sony Bravia) tone maps those frames with it, which
++ * nothing reports, and returns them some frames late; the renderer then maps
++ * them a second time. The message is relabelled in place, from registered (4)
++ * to unregistered (5) user data, which decoders ignore, and its metadata goes
++ * to the output frame instead.
++ */
++static int hide_hdr10plus(AVCodecContext *avctx, MediaCodecDecContext *ctx, AVPacket *pkt)
++{
++    uint8_t metadata[AV_HDR_PLUS_MAX_PAYLOAD_SIZE];
++    const uint8_t *end = pkt->data + pkt->size;
++    const uint8_t *sc = dv_next_startcode(pkt->data, end);
++
++    while (end - sc > 5) {
++        const uint8_t *nal = sc + 3;
++        int type = (nal[0] >> 1) & 0x3f;
++
++        if (type < 32) /* slice data: no prefix SEI follows */
++            break;
++        sc = dv_next_startcode(nal, end);
++        if (type == 39) {
++            int size = 0;
++            const uint8_t *pos = sei_find_hdr10plus(nal, sc, metadata, &size);
++            if (pos) {
++                ptrdiff_t offset = pos - pkt->data, next = sc - pkt->data;
++                int ret = av_packet_make_writable(pkt);
++                if (ret < 0)
++                    return ret;
++                if (size) {
++                    ret = ff_mediacodec_dec_queue_hdr10plus(avctx, ctx, pkt->pts,
++                                                            metadata, size);
++                    if (ret < 0)
++                        return ret;
++                }
++                pkt->data[offset] = 5;
++                end = pkt->data + pkt->size;
++                sc  = pkt->data + next;
++            }
++        }
++    }
+     return 0;
+ }
+ #endif
+@@ -936,6 +1045,13 @@
+                 return ret;
+             ret = 0;
+         }
++        if (ret >= 0 && avctx->codec_id == AV_CODEC_ID_HEVC && !s->ctx->surface) {
++            ret = hide_hdr10plus(avctx, s->ctx, &s->buffered_pkt);
++            if (ret < 0) {
++                av_packet_unref(&s->buffered_pkt);
++                return ret;
++            }
++        }
+ #endif
+         if (ret == AVERROR_EOF) {
+             AVPacket null_pkt = { 0 };
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -27,6 +27,7 @@
+ 
+ #include "libavutil/avassert.h"
+ #include "libavutil/common.h"
++#include "libavutil/hdr_dynamic_metadata.h"
+ #include "libavutil/hwcontext_mediacodec.h"
+ #include "libavutil/intreadwrite.h"
+ #include "libavutil/mastering_display_metadata.h"
+@@ -961,6 +962,62 @@
+     return 0;
+ }
+ 
++static void mediacodec_hdr10plus_clear_queue(MediaCodecDecContext *s)
++{
++    for (int i = 0; i < MEDIACODEC_HDR10PLUS_QUEUE_SIZE; i++)
++        av_buffer_unref(&s->hdr10plus_queue[i].metadata);
++}
++
++int ff_mediacodec_dec_queue_hdr10plus(AVCodecContext *avctx, MediaCodecDecContext *s,
++                                      int64_t pts, const uint8_t *data, size_t size)
++{
++    MediaCodecHDR10PlusEntry *entry;
++    AVDynamicHDRPlus *metadata;
++    AVBufferRef *buf;
++    size_t metadata_size;
++
++    metadata = av_dynamic_hdr_plus_alloc(&metadata_size);
++    if (!metadata)
++        return AVERROR(ENOMEM);
++    if (av_dynamic_hdr_plus_from_t35(metadata, data, size) < 0) {
++        av_log(avctx, AV_LOG_DEBUG, "Error parsing HDR10+ metadata.\n");
++        av_free(metadata);
++        return 0;
++    }
++    buf = av_buffer_create((uint8_t *) metadata, metadata_size, NULL, NULL, 0);
++    if (!buf) {
++        av_free(metadata);
++        return AVERROR(ENOMEM);
++    }
++
++    /* As in ff_mediacodec_dec_parse_dovi() */
++    if (pts == AV_NOPTS_VALUE)
++        pts = 0;
++    if (pts && avctx->pkt_timebase.num && avctx->pkt_timebase.den)
++        pts = av_rescale_q(pts, avctx->pkt_timebase, AV_TIME_BASE_Q);
++
++    entry = &s->hdr10plus_queue[s->hdr10plus_queue_next++ % MEDIACODEC_HDR10PLUS_QUEUE_SIZE];
++    av_buffer_unref(&entry->metadata);
++    entry->pts = pts;
++    entry->metadata = buf;
++    return 0;
++}
++
++static int mediacodec_attach_hdr10plus(MediaCodecDecContext *s, int64_t pts, AVFrame *frame)
++{
++    for (int i = 0; i < MEDIACODEC_HDR10PLUS_QUEUE_SIZE; i++) {
++        MediaCodecHDR10PlusEntry *entry = &s->hdr10plus_queue[i];
++        if (!entry->metadata || entry->pts != pts)
++            continue;
++
++        if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS, entry->metadata))
++            return AVERROR(ENOMEM);
++        entry->metadata = NULL;
++        break;
++    }
++    return 0;
++}
++
+ static int mediacodec_dec_flush_codec(AVCodecContext *avctx, MediaCodecDecContext *s)
+ {
+     FFAMediaCodec *codec = s->codec;
+@@ -975,6 +1032,7 @@
+     atomic_init(&s->hw_buffer_count, 0);
+     s->current_input_buffer = -1;
+ 
++    mediacodec_hdr10plus_clear_queue(s);
+     mediacodec_dovi_clear_queue(s);
+ #if CONFIG_DOVI_RPUDEC
+     ff_dovi_ctx_flush(&s->dovi);
+@@ -1329,7 +1387,8 @@
+                 }
+ 
+                 /* The surface's frames carry it themselves. */
+-                if ((ret = mediacodec_attach_hdr_static(avctx, s, frame)) < 0) {
++                if ((ret = mediacodec_attach_hdr_static(avctx, s, frame)) < 0 ||
++                    (ret = mediacodec_attach_hdr10plus(s, info.presentationTimeUs, frame)) < 0) {
+                     av_frame_unref(frame);
+                     return ret;
+                 }
+@@ -1442,6 +1501,7 @@
+         }
+     }
+ 
++    mediacodec_hdr10plus_clear_queue(s);
+     mediacodec_dovi_uninit(s);
+     ff_mediacodec_dec_unref(s);
+ 
+diff --git a/libavcodec/mediacodecdec_common.h b/libavcodec/mediacodecdec_common.h
+--- a/libavcodec/mediacodecdec_common.h
++++ b/libavcodec/mediacodecdec_common.h
+@@ -42,6 +42,13 @@
+     AVBufferRef *metadata;  ///< AVDOVIMetadata
+     AVBufferRef *rpu;       ///< raw RPU payload (AV_FRAME_DATA_DOVI_RPU_BUFFER)
+ } MediaCodecDoviEntry;
++
++#define MEDIACODEC_HDR10PLUS_QUEUE_SIZE 64
++
++typedef struct MediaCodecHDR10PlusEntry {
++    int64_t pts;            ///< presentation time passed to MediaCodec, in us
++    AVBufferRef *metadata;  ///< AVDynamicHDRPlus
++} MediaCodecHDR10PlusEntry;
+ 
+ typedef struct MediaCodecDecContext {
+ 
+@@ -99,6 +106,11 @@
+     bool has_hdr_static;
+     uint16_t hdr_static[12];
+ 
++    /* HDR10+ metadata kept from the decoder, for the output frame with the same
++     * presentation time. */
++    MediaCodecHDR10PlusEntry hdr10plus_queue[MEDIACODEC_HDR10PLUS_QUEUE_SIZE];
++    unsigned hdr10plus_queue_next;
++
+     /* Dolby Vision (HEVC): MediaCodec ignores the RPU NAL units, so they are
+      * parsed from the input packets and attached to the output frame with the
+      * same presentation time. */
+@@ -137,6 +149,17 @@
+                                  MediaCodecDecContext *s,
+                                  const AVPacket *pkt);
+ 
++/**
++ * Keep the HDR10+ metadata of an input packet, to be attached to the output
++ * frame with the same presentation time.
++ *
++ * @param pts  the packet's, in the codec context's pkt_timebase
++ * @param data the metadata, from its application version on
++ */
++int ff_mediacodec_dec_queue_hdr10plus(AVCodecContext *avctx,
++                                      MediaCodecDecContext *s, int64_t pts,
++                                      const uint8_t *data, size_t size);
++
+ int ff_mediacodec_dec_close(AVCodecContext *avctx,
+                             MediaCodecDecContext *s);
+ 

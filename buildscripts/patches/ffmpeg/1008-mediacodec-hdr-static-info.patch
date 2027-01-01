@@ -1,0 +1,131 @@
+Synker: pass on the mastering display and light levels (hdr-static-info) that
+MediaCodec reports, on frames copied to memory. Without them gpu-next maps an
+HDR film's colours from the whole of BT.2020 and from an unknown peak: on a
+Sony Bravia an HDR10 film was about 20% darker than with software decoding,
+and a Dolby Vision profile 7 film's skin paler and its teal bluer.
+
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -28,6 +28,8 @@
+ #include "libavutil/avassert.h"
+ #include "libavutil/common.h"
+ #include "libavutil/hwcontext_mediacodec.h"
++#include "libavutil/intreadwrite.h"
++#include "libavutil/mastering_display_metadata.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/log.h"
+ #include "libavutil/pixfmt.h"
+@@ -555,6 +557,75 @@
+     }                                                                                  \
+ } while (0)                                                                            \
+ 
++/* MediaFormat's KEY_HDR_STATIC_INFO: a type byte, 0, and 12 little-endian
++ * 16-bit values: the red, green, blue and white points (x, y in 0.00002), the
++ * mastering display's maximum (cd/m2) and minimum (0.0001 cd/m2) luminance,
++ * MaxCLL and MaxFALL. */
++static void mediacodec_parse_hdr_static(MediaCodecDecContext *s)
++{
++    void *data = NULL;
++    size_t size = 0;
++
++    s->has_hdr_static = false;
++    if (!ff_AMediaFormat_getBuffer(s->format, "hdr-static-info", &data, &size) || !data)
++        return;
++    if (size >= 25 && !AV_RB8(data)) {
++        for (int i = 0; i < 12; i++)
++            s->hdr_static[i] = AV_RL16((const uint8_t *)data + 1 + 2 * i);
++        s->has_hdr_static = true;
++    }
++    if (!s->use_ndk_codec) /* the NDK's buffer belongs to the format */
++        av_free(data);
++}
++
++static int mediacodec_attach_hdr_static(AVCodecContext *avctx, MediaCodecDecContext *s,
++                                        AVFrame *frame)
++{
++    const uint16_t *v = s->hdr_static;
++    bool has_primaries = true;
++    int ret;
++
++    if (!s->has_hdr_static)
++        return 0;
++
++    for (int i = 0; i < 8; i++)
++        has_primaries &= v[i] > 0 && v[i] <= 50000;
++
++    if (has_primaries || v[8]) {
++        AVMasteringDisplayMetadata *mdm;
++        ret = ff_decode_mastering_display_new(avctx, frame, &mdm);
++        if (ret < 0)
++            return ret;
++        if (mdm) {
++            if (has_primaries) {
++                for (int i = 0; i < 3; i++)
++                    for (int j = 0; j < 2; j++)
++                        mdm->display_primaries[i][j] = av_make_q(v[2 * i + j], 50000);
++                for (int j = 0; j < 2; j++)
++                    mdm->white_point[j] = av_make_q(v[6 + j], 50000);
++                mdm->has_primaries = 1;
++            }
++            if (v[8]) {
++                mdm->max_luminance = av_make_q(v[8], 1);
++                mdm->min_luminance = av_make_q(v[9], 10000);
++                mdm->has_luminance = 1;
++            }
++        }
++    }
++
++    if (v[10] || v[11]) {
++        AVContentLightMetadata *clm;
++        ret = ff_decode_content_light_new(avctx, frame, &clm);
++        if (ret < 0)
++            return ret;
++        if (clm) {
++            clm->MaxCLL  = v[10];
++            clm->MaxFALL = v[11];
++        }
++    }
++    return 0;
++}
++
+ static int mediacodec_dec_parse_video_format(AVCodecContext *avctx, MediaCodecDecContext *s)
+ {
+     int ret = 0;
+@@ -673,6 +744,8 @@
+     AMEDIAFORMAT_GET_INT32(color_transfer, "color-transfer", 0);
+     if (color_transfer)
+         avctx->color_trc = ff_AMediaFormatColorTransfer_to_AVColorTransfer(color_transfer);
++
++    mediacodec_parse_hdr_static(s);
+ 
+     av_log(avctx, AV_LOG_INFO,
+         "Output crop parameters top=%d bottom=%d left=%d right=%d, "
+@@ -1254,6 +1327,12 @@
+                     av_log(avctx, AV_LOG_ERROR, "Failed to wrap MediaCodec buffer\n");
+                     return ret;
+                 }
++
++                /* The surface's frames carry it themselves. */
++                if ((ret = mediacodec_attach_hdr_static(avctx, s, frame)) < 0) {
++                    av_frame_unref(frame);
++                    return ret;
++                }
+             }
+ 
+             if (s->dovi_enabled &&
+diff --git a/libavcodec/mediacodecdec_common.h b/libavcodec/mediacodecdec_common.h
+--- a/libavcodec/mediacodecdec_common.h
++++ b/libavcodec/mediacodecdec_common.h
+@@ -94,6 +94,11 @@
+     // the AVCodecContext profile).
+     int profile_override;
+ 
++    /* The output format's "hdr-static-info": mastering display and light
++     * levels, as 12 values of CTA-861.3's type 1. */
++    bool has_hdr_static;
++    uint16_t hdr_static[12];
++
+     /* Dolby Vision (HEVC): MediaCodec ignores the RPU NAL units, so they are
+      * parsed from the input packets and attached to the output frame with the
+      * same presentation time. */
